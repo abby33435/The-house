@@ -893,23 +893,57 @@ var HEAD_X=-0.6, DOOR_X1=1.05, DOOR_X2=2.45;
    haze and defocused city glow, so no flat textured plane, corner or
    sharp building is ever visible from any angle. Drawn first with no
    depth write, so the house always renders over it. */
-var cityMat=new THREE.MeshBasicMaterial({map:cityNightTex,side:THREE.DoubleSide,
-  depthWrite:false,fog:false,toneMapped:false});
 var cityWinMat=new THREE.MeshBasicMaterial({map:cityNightWinTex,fog:false,toneMapped:false});
-var skyDome=new THREE.Mesh(new THREE.SphereGeometry(58,48,28),cityMat);
-skyDome.renderOrder=-10;scene.add(skyDome);
-/* ground disc fades out at its rim (radial alpha) so its edge dissolves
-   into the horizon haze instead of drawing a hard arc against the sky */
-var groundFadeTex=makeTex(256,256,function(g,w,h){
-  var gr=g.createRadialGradient(w/2,h/2,w*0.16,w/2,h/2,w*0.5);
-  gr.addColorStop(0,'#ffffff');gr.addColorStop(0.34,'#ffffff');
-  gr.addColorStop(1,'#000000');
-  g.fillStyle=gr;g.fillRect(0,0,w,h);
+/* Procedural atmosphere: pixel-shaded sky, no panoramic background image. */
+var skyUniforms={uTime:{value:0},uNight:{value:1}};
+var terrainUniforms={uTime:{value:0},uNight:{value:1}};
+var skyMat=new THREE.ShaderMaterial({
+  uniforms:skyUniforms,side:THREE.BackSide,depthWrite:false,depthTest:false,
+  vertexShader:`
+    varying vec3 vDir;
+    void main(){vDir=normalize(position);gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}
+  `,
+  fragmentShader:`
+    precision highp float;
+    varying vec3 vDir;uniform float uTime;uniform float uNight;
+    float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+    float noise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.0-2.0*f);return mix(mix(hash(i),hash(i+vec2(1.,0.)),f.x),mix(hash(i+vec2(0.,1.)),hash(i+vec2(1.,1.)),f.x),f.y);}
+    float fbm(vec2 p){float v=0.,a=.5;for(int i=0;i<4;i++){v+=a*noise(p);p=p*2.03+vec2(13.1,7.7);a*=.5;}return v;}
+    void main(){
+      vec3 d=normalize(vDir);float h=clamp(d.y*.5+.5,0.,1.);
+      vec2 p=vec2(atan(d.z,d.x)*.42,d.y*2.15);float t=uTime*.012;
+      float n=fbm(p*2.1+vec2(t,-t*.55));float n2=fbm(p*4.-vec2(t*.65,t*.32));
+      float haze=smoothstep(.05,.92,n*.72+n2*.28);float horizon=exp(-pow((d.y+.10)*3.,2.));
+      vec3 night=mix(vec3(.105,.125,.205),vec3(.012,.022,.052),smoothstep(.08,.92,h));
+      night=mix(night,vec3(.035,.055,.105),smoothstep(.10,.72,h)*(.55+haze*.12));
+      night+=vec3(.035,.045,.085)*haze*(.22+.45*horizon);
+      night+=vec3(.045,.035,.075)*pow(max(0.,1.-abs(d.x+.38)*2.),3.)*horizon;
+      vec3 day=mix(vec3(.76,.79,.78),vec3(.27,.43,.61),smoothstep(.05,.95,h));
+      day=mix(day,vec3(.52,.66,.77),horizon*.35);
+      gl_FragColor=vec4(mix(day,night,uNight),1.);
+    }
+  `
 });
-var groundMat=std(0x9aa7b5,1,0,{transparent:true,alphaMap:groundFadeTex});
-var ground=new THREE.Mesh(new THREE.CircleGeometry(57,56),groundMat);
-ground.rotation.x=-Math.PI/2;ground.position.y=-0.28;
-ground.receiveShadow=true;scene.add(ground);
+var skyDome=new THREE.Mesh(new THREE.SphereGeometry(180,64,40),skyMat);
+skyDome.renderOrder=-10;scene.add(skyDome);
+/* Continuous terrain: shallow vertex relief and a long atmospheric fade. */
+var terrainMat=new THREE.ShaderMaterial({
+  uniforms:terrainUniforms,side:THREE.DoubleSide,
+  vertexShader:`
+    varying vec3 vWorld;varying float vWave;uniform float uTime;
+    void main(){vec3 p=position;float w=sin(p.x*.055+uTime*.10)*.055+cos(p.y*.047-uTime*.08)*.045;p.z+=w;vWave=w;vec4 world=modelMatrix*vec4(p,1.);vWorld=world.xyz;gl_Position=projectionMatrix*viewMatrix*world;}
+  `,
+  fragmentShader:`
+    precision highp float;varying vec3 vWorld;varying float vWave;uniform float uNight;
+    void main(){float dist=length(vWorld.xz);float fade=smoothstep(18.,105.,dist);float grain=sin(vWorld.x*.8)*sin(vWorld.z*.7)*.012;
+      vec3 nearCol=mix(vec3(.42,.47,.49)+grain,vec3(.055,.071,.105)+grain,uNight);
+      vec3 farCol=mix(vec3(.70,.75,.77),vec3(.095,.115,.17),uNight);
+      gl_FragColor=vec4(mix(nearCol,farCol,fade)*(1.+vWave*.35),1.);
+    }
+  `
+});
+var ground=new THREE.Mesh(new THREE.PlaneGeometry(260,260,180,180),terrainMat);
+ground.rotation.x=-Math.PI/2;ground.position.y=-.30;ground.receiveShadow=true;scene.add(ground);
 
 /* floors: wood in living/corridor, tile inside bathroom, tile dry-area patch
    in front of the sliding door / vanity with a boundary strip (plan marking) */
@@ -1730,18 +1764,18 @@ function applyLoft(){
 function applyDayNight(){
   if(state.night){
     scene.background.set(0x1a2334);scene.fog.color.set(0x232838);
-    cityMat.map=cityNightTex;cityWinMat.map=cityNightWinTex;
+    skyUniforms.uNight.value=1;terrainUniforms.uNight.value=1;cityWinMat.map=cityNightWinTex;
     hemi.intensity=0.38;hemi.color.set(0xcfd8e8);
     sun.intensity=0.55;sun.color.set(0xbfd0e8);
-    groundMat.color.set(0x5d6a7a);snow.visible=true;
+    snow.visible=true;
   }else{
     scene.background.set(0xc3d7e9);scene.fog.color.set(0xdde8ee);
-    cityMat.map=cityDayTex;cityWinMat.map=cityDayWinTex;
+    skyUniforms.uNight.value=0;terrainUniforms.uNight.value=0;cityWinMat.map=cityDayWinTex;
     hemi.intensity=1.15;hemi.color.set(0xeaf2fb);
     sun.intensity=2.4;sun.color.set(0xfff1da);
-    groundMat.color.set(0xdfe6ea);snow.visible=false;
+    snow.visible=false;
   }
-  cityMat.needsUpdate=true;cityWinMat.needsUpdate=true;
+  cityWinMat.needsUpdate=true;
 }
 function applyLights(){
   warmLights.forEach(function(p){p.visible=state.lights;});
@@ -2433,6 +2467,7 @@ function tick(){
     camera.position.add(off);
     controls.target.add(off);
   }
+  skyUniforms.uTime.value=elapsed;terrainUniforms.uTime.value=elapsed;skyDome.position.copy(camera.position);
   controls.update();
   if(typeof updateOverlays==='function')updateOverlays();
   if(!tick.shadowDone){renderer.shadowMap.needsUpdate=true;tick.shadowDone=true;}
